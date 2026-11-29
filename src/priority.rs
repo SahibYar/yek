@@ -1,7 +1,10 @@
 use git2;
 use regex;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 use tracing::debug;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -96,11 +99,21 @@ pub fn compute_recentness_boost(
 /// Get the commit time of the most recent change to each file using git2.
 /// Returns a map from file path (relative to the repo root) → last commit Unix time.
 /// If Git or .git folder is missing, returns None instead of erroring.
-/// Only considers up to `max_commits` most recent commits.
+/// Only considers up to `max_commits` most recent commits; files not changed
+/// within that window are left out of the map.
 pub fn get_recent_commit_times_git2(
     repo_path: &Path,
     max_commits: usize,
 ) -> Option<HashMap<String, u64>> {
+    get_recent_commit_times_with_root(repo_path, max_commits).map(|(_, times)| times)
+}
+
+/// Like [`get_recent_commit_times_git2`], but also returns the repository's
+/// working-directory root, which the returned paths are relative to.
+pub fn get_recent_commit_times_with_root(
+    repo_path: &Path,
+    max_commits: usize,
+) -> Option<(PathBuf, HashMap<String, u64>)> {
     // Walk up until you find a .git folder but not higher than the base of the given repo_path
     let mut current_path = repo_path.to_path_buf();
     while current_path.components().count() > 1 {
@@ -160,18 +173,30 @@ pub fn get_recent_commit_times_git2(
             }
         };
 
-        let time = commit.time().seconds() as u64;
-        tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
-            if let Some(name) = entry.name() {
-                if entry.kind() == Some(git2::ObjectType::Blob) {
-                    let full_path = format!("{}{}", root, name);
-                    commit_times.entry(full_path).or_insert(time);
-                }
+        // Only the files this commit actually changed get its time. Walking the
+        // whole tree instead would stamp every file in HEAD with HEAD's time.
+        let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
+        let diff = match repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None) {
+            Ok(diff) => diff,
+            Err(e) => {
+                debug!("Failed to diff commit {:?}: {:?}", oid, e);
+                continue;
             }
-            git2::TreeWalkResult::Ok
-        })
-        .ok()?;
+        };
+
+        let time = commit.time().seconds() as u64;
+        for delta in diff.deltas() {
+            if delta.status() == git2::Delta::Deleted {
+                continue;
+            }
+            if let Some(path) = delta.new_file().path() {
+                commit_times
+                    .entry(path.to_string_lossy().into_owned())
+                    .or_insert(time);
+            }
+        }
     }
 
-    Some(commit_times)
+    let repo_root = repo.workdir()?.to_path_buf();
+    Some((repo_root, commit_times))
 }

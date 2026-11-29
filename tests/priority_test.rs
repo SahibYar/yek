@@ -223,6 +223,41 @@ mod priority_tests {
     }
 
     #[test]
+    fn commit_time_is_when_the_file_last_changed_not_the_head_commit() {
+        let dir = tempdir().unwrap();
+        let repo_path = dir.path();
+        let git = |args: &[&str], date: &str| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo_path)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        let old_date = "2020-01-01T00:00:00+0000";
+        let new_date = "2024-01-01T00:00:00+0000";
+
+        git(&["init", "-q"], old_date);
+        fs::write(repo_path.join("old.txt"), "old").unwrap();
+        git(&["add", "."], old_date);
+        git(&["commit", "-q", "-m", "old"], old_date);
+        fs::write(repo_path.join("new.txt"), "new").unwrap();
+        git(&["add", "."], new_date);
+        git(&["commit", "-q", "-m", "new"], new_date);
+
+        let times = get_recent_commit_times_git2(repo_path, 100).unwrap();
+
+        assert_eq!(times.get("old.txt"), Some(&1_577_836_800)); // 2020-01-01
+        assert_eq!(times.get("new.txt"), Some(&1_704_067_200)); // 2024-01-01
+    }
+
+    #[test]
     fn test_get_recent_commit_times_empty_repo() {
         let dir = tempdir().unwrap();
         let repo_path = dir.path();

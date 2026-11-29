@@ -9,7 +9,7 @@ use path_slash::PathBufExt;
 use rayon::prelude::*;
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -19,6 +19,8 @@ use tracing::debug;
 pub struct ParallelFileProcessor {
     context: Arc<ProcessingContext>,
     file_counter: Arc<Mutex<HashMap<i32, usize>>>,
+    /// Git recency boost keyed by canonical absolute file path.
+    recentness_boost: HashMap<PathBuf, i32>,
 }
 
 impl ParallelFileProcessor {
@@ -26,6 +28,19 @@ impl ParallelFileProcessor {
         Self {
             context: Arc::new(context),
             file_counter: Arc::new(Mutex::new(HashMap::new())),
+            recentness_boost: HashMap::new(),
+        }
+    }
+
+    /// Apply a Git recency boost, keyed by canonical absolute file path.
+    pub fn with_recentness_boost(self, boost_map: &HashMap<String, i32>) -> Self {
+        let recentness_boost = boost_map
+            .iter()
+            .map(|(path, boost)| (PathBuf::from(path), *boost))
+            .collect();
+        Self {
+            recentness_boost,
+            ..self
         }
     }
 
@@ -195,7 +210,8 @@ impl ParallelFileProcessor {
                     debug!("Skipping binary file: {rel_path}");
                     Ok(Vec::new())
                 } else {
-                    let processed_file = self.create_processed_file(&rel_path, &content)?;
+                    let processed_file =
+                        self.create_processed_file(file_path, &rel_path, &content)?;
                     Ok(vec![processed_file])
                 }
             }
@@ -291,7 +307,7 @@ impl ParallelFileProcessor {
         }
 
         // Calculate priority with category
-        let (priority, category) = self.calculate_priority_with_category(rel_path);
+        let (priority, category) = self.calculate_priority_with_category(file_path, rel_path);
 
         // Get thread-safe file index
         let file_index = self.get_next_file_index(priority);
@@ -335,6 +351,7 @@ impl ParallelFileProcessor {
     /// Calculate priority for a file including category-based offset
     fn calculate_priority_with_category(
         &self,
+        file_path: &Path,
         rel_path: &str,
     ) -> (i32, crate::category::FileCategory) {
         use crate::priority::get_file_priority_with_category;
@@ -346,17 +363,21 @@ impl ParallelFileProcessor {
             &self.context.processing_config.category_weights,
         );
 
-        // Apply git boost if available
-        if let Some(commit_time) = self.context.repository_info.commit_times.get(rel_path) {
-            let max_boost = self.context.input_config.git_boost_max.unwrap_or(100);
-            priority += self.calculate_git_boost(
-                *commit_time,
-                &self.context.repository_info.commit_times,
-                max_boost,
-            );
-        }
+        priority += self.recentness_boost_for(file_path);
 
         (priority, category)
+    }
+
+    /// Look up the Git recency boost for a file, or 0 when it has none.
+    fn recentness_boost_for(&self, file_path: &Path) -> i32 {
+        if self.recentness_boost.is_empty() {
+            return 0;
+        }
+        file_path
+            .canonicalize()
+            .ok()
+            .and_then(|path| self.recentness_boost.get(&path).copied())
+            .unwrap_or(0)
     }
 
     /// Calculate git boost for a file
@@ -431,8 +452,13 @@ impl ParallelFileProcessor {
     }
 
     /// Create a processed file with proper metadata
-    fn create_processed_file(&self, rel_path: &str, content: &[u8]) -> Result<ProcessedFile> {
-        let (priority, category) = self.calculate_priority_with_category(rel_path);
+    fn create_processed_file(
+        &self,
+        file_path: &Path,
+        rel_path: &str,
+        content: &[u8],
+    ) -> Result<ProcessedFile> {
+        let (priority, category) = self.calculate_priority_with_category(file_path, rel_path);
         let file_index = self.get_next_file_index(priority);
 
         Ok(ProcessedFile::new_with_category(
@@ -465,11 +491,13 @@ pub fn normalize_path(path: &Path, base: &Path) -> String {
         .to_string()
 }
 
-/// Legacy function for backward compatibility - delegates to new implementation
+/// Legacy function for backward compatibility - delegates to new implementation.
+///
+/// `boost_map` holds the Git recency boost keyed by canonical absolute file path.
 pub fn process_files_parallel(
     base_path: &Path,
     config: &crate::config::YekConfig,
-    _boost_map: &HashMap<String, i32>,
+    boost_map: &HashMap<String, i32>,
 ) -> Result<Vec<ProcessedFile>> {
     // This is a temporary bridge - in the final implementation,
     // this would be replaced with the new pipeline-based approach
@@ -497,7 +525,8 @@ pub fn process_files_parallel(
         },
         crate::models::RepositoryInfo::new(base_path.to_path_buf(), false), // TODO: Proper repo info
         Arc::new(crate::repository::RealFileSystem),
-    ));
+    ))
+    .with_recentness_boost(boost_map);
 
     processor.process_files_parallel(base_path)
 }
