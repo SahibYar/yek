@@ -190,7 +190,9 @@ pub fn get_recent_commit_times_with_root(
     }
     revwalk.set_sorting(git2::Sort::TIME).ok()?;
 
-    let mut commit_times = HashMap::new();
+    // The newest commit touching a path decides its entry; `None` marks a
+    // path whose newest change was a deletion, so older commits can't revive it.
+    let mut latest_change: HashMap<String, Option<u64>> = HashMap::new();
     for oid_result in revwalk.take(max_commits) {
         let oid = match oid_result {
             Ok(oid) => oid,
@@ -228,17 +230,19 @@ pub fn get_recent_commit_times_with_root(
 
         let time = commit.time().seconds() as u64;
         for delta in diff.deltas() {
-            if delta.status() == git2::Delta::Deleted {
-                continue;
-            }
+            let deleted = delta.status() == git2::Delta::Deleted;
             if let Some(path) = delta.new_file().path() {
-                commit_times
+                latest_change
                     .entry(path.to_string_lossy().into_owned())
-                    .or_insert(time);
+                    .or_insert((!deleted).then_some(time));
             }
         }
     }
 
+    let commit_times = latest_change
+        .into_iter()
+        .filter_map(|(path, time)| time.map(|t| (path, t)))
+        .collect();
     let repo_root = repo.workdir()?.to_path_buf();
     Some((repo_root, commit_times))
 }
