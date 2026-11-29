@@ -13,18 +13,47 @@ pub struct PriorityRule {
     pub score: i32,
 }
 
+/// Priority rules with their patterns compiled once, for scoring many files.
+///
+/// Rules whose pattern is not a valid regex are skipped, matching
+/// [`get_file_priority`].
+#[derive(Debug, Clone)]
+pub struct CompiledPriorityRules {
+    rules: Vec<(regex::Regex, i32)>,
+}
+
+impl CompiledPriorityRules {
+    pub fn new(rules: &[PriorityRule]) -> Self {
+        let rules = rules
+            .iter()
+            .filter_map(|rule| match regex::Regex::new(&rule.pattern) {
+                Ok(re) => Some((re, rule.score)),
+                Err(e) => {
+                    debug!("Skipping invalid priority pattern {:?}: {e}", rule.pattern);
+                    None
+                }
+            })
+            .collect();
+        Self { rules }
+    }
+
+    /// Sum of the scores of every rule whose pattern matches `path`.
+    pub fn score(&self, path: &str) -> i32 {
+        self.rules
+            .iter()
+            .filter(|(re, _)| re.is_match(path))
+            .map(|(_, score)| score)
+            .sum()
+    }
+}
+
 /// Determine final priority of a file by scanning the priority list
 /// in descending order of score.
+///
+/// Compiles every pattern on each call; when scoring many files, build a
+/// [`CompiledPriorityRules`] once instead.
 pub fn get_file_priority(path: &str, rules: &[PriorityRule]) -> i32 {
-    let mut priority = 0;
-    for rule in rules {
-        if let Ok(re) = regex::Regex::new(&rule.pattern) {
-            if re.is_match(path) {
-                priority += rule.score;
-            }
-        }
-    }
-    priority
+    CompiledPriorityRules::new(rules).score(path)
 }
 
 /// Calculate file priority including category-based offset
@@ -33,8 +62,21 @@ pub fn get_file_priority_with_category(
     rules: &[PriorityRule],
     category_weights: &crate::category::CategoryWeights,
 ) -> (i32, crate::category::FileCategory) {
+    get_compiled_file_priority_with_category(
+        path,
+        &CompiledPriorityRules::new(rules),
+        category_weights,
+    )
+}
+
+/// Like [`get_file_priority_with_category`], with the rules compiled up front.
+pub fn get_compiled_file_priority_with_category(
+    path: &str,
+    rules: &CompiledPriorityRules,
+    category_weights: &crate::category::CategoryWeights,
+) -> (i32, crate::category::FileCategory) {
     let category = crate::category::categorize_file(path);
-    let rule_priority = get_file_priority(path, rules);
+    let rule_priority = rules.score(path);
     let category_offset = category_weights.get_offset(category);
     let total_priority = rule_priority + category_offset;
 

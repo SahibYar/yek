@@ -1,6 +1,7 @@
 use crate::{
     models::{InputConfig, OutputConfig, ProcessedFile, ProcessingConfig},
     pipeline::ProcessingContext,
+    priority::{get_compiled_file_priority_with_category, CompiledPriorityRules},
 };
 use anyhow::{anyhow, Result};
 use content_inspector::{inspect, ContentType};
@@ -21,11 +22,15 @@ pub struct ParallelFileProcessor {
     file_counter: Arc<Mutex<HashMap<i32, usize>>>,
     /// Git recency boost keyed by canonical absolute file path.
     recentness_boost: HashMap<PathBuf, i32>,
+    /// Priority rules compiled once instead of once per file.
+    priority_rules: CompiledPriorityRules,
 }
 
 impl ParallelFileProcessor {
     pub fn new(context: ProcessingContext) -> Self {
+        let priority_rules = CompiledPriorityRules::new(&context.processing_config.priority_rules);
         Self {
+            priority_rules,
             context: Arc::new(context),
             file_counter: Arc::new(Mutex::new(HashMap::new())),
             recentness_boost: HashMap::new(),
@@ -354,12 +359,10 @@ impl ParallelFileProcessor {
         file_path: &Path,
         rel_path: &str,
     ) -> (i32, crate::category::FileCategory) {
-        use crate::priority::get_file_priority_with_category;
-
         // Get base priority from rules and category
-        let (mut priority, category) = get_file_priority_with_category(
+        let (mut priority, category) = get_compiled_file_priority_with_category(
             rel_path,
-            &self.context.processing_config.priority_rules,
+            &self.priority_rules,
             &self.context.processing_config.category_weights,
         );
 

@@ -764,3 +764,44 @@ fn test_get_recent_commit_times_git_with_submodules() {
     // Should handle repos with submodules configuration
     assert!(times.is_none() || times.unwrap().is_empty());
 }
+
+mod compiled_priority_rules_tests {
+    use yek::priority::{get_file_priority, CompiledPriorityRules, PriorityRule};
+
+    fn rule(pattern: &str, score: i32) -> PriorityRule {
+        PriorityRule {
+            pattern: pattern.to_string(),
+            score,
+        }
+    }
+
+    #[test]
+    fn sums_scores_of_every_matching_rule() {
+        let compiled = CompiledPriorityRules::new(&[rule("^src/", 5), rule(r"\.rs$", 10)]);
+
+        assert_eq!(compiled.score("src/main.rs"), 15);
+        assert_eq!(compiled.score("src/README.md"), 5);
+        assert_eq!(compiled.score("docs/guide.md"), 0);
+    }
+
+    #[test]
+    fn skips_rules_with_invalid_patterns() {
+        let compiled = CompiledPriorityRules::new(&[rule("[unclosed", 99), rule("main", 1)]);
+
+        assert_eq!(compiled.score("main.rs"), 1);
+    }
+
+    #[test]
+    fn matches_uncompiled_scoring_for_the_same_rules() {
+        let rules = [rule("^src/", 5), rule(r"\.rs$", 10), rule("test", -3)];
+        let compiled = CompiledPriorityRules::new(&rules);
+
+        for path in ["src/main.rs", "tests/test_x.rs", "README.md", "src/test.md"] {
+            assert_eq!(
+                compiled.score(path),
+                get_file_priority(path, &rules),
+                "{path}"
+            );
+        }
+    }
+}
